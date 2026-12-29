@@ -37,6 +37,7 @@ type door struct {
 }
 type serviceClient struct {
 	base, key, secret string
+	profile, userID   string
 	http              *http.Client
 }
 
@@ -65,7 +66,14 @@ func newServiceClient(cfg map[string]any) (*serviceClient, error) {
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
-	return &serviceClient{base: strings.TrimRight(u.String(), "/"), key: key, secret: secret, http: &http.Client{Transport: tr, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	profile := value(cfg, "api_profile")
+	if profile == "hikcentral-professional-v1" && (len(value(cfg, "user_id")) == 0 || len(value(cfg, "user_id")) > 32 || strings.ContainsAny(value(cfg, "user_id"), "\r\n/\\:*?\"<>|'")) {
+		return nil, errors.New("valid HikCentral user_id required")
+	}
+	if profile != "" && profile != "isecure" && profile != "hikcentral-professional-v1" {
+		return nil, errors.New("unsupported api_profile")
+	}
+	return &serviceClient{profile: profile, userID: value(cfg, "user_id"), base: strings.TrimRight(u.String(), "/"), key: key, secret: secret, http: &http.Client{Transport: tr, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 func signRequest(method, path string, h http.Header, names []string, secret string) string {
@@ -88,7 +96,7 @@ func signRequest(method, path string, h http.Header, names []string, secret stri
 }
 
 func (c *serviceClient) post(ctx context.Context, path string, in, out any) error {
-	if path != doorListPath {
+	if path != doorListPath && !(c.profile == "hikcentral-professional-v1" && (path == hcpList || path == hcpInfo || path == hcpControl || path == hcpEvents)) {
 		return errors.New("unsupported iSecure endpoint")
 	}
 	body, err := json.Marshal(in)
@@ -98,6 +106,9 @@ func (c *serviceClient) post(ctx context.Context, path string, in, out any) erro
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
 	if err != nil {
 		return errors.New("cannot create request")
+	}
+	if c.profile == "hikcentral-professional-v1" {
+		req.Header.Set("userId", c.userID)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
@@ -127,10 +138,7 @@ func (c *serviceClient) post(ctx context.Context, path string, in, out any) erro
 	}
 	var env struct {
 		Code json.RawMessage `json:"code"`
-		Data struct {
-			Total int    `json:"total"`
-			List  []door `json:"list"`
-		} `json:"data"`
+		Data json.RawMessage `json:"data"`
 	}
 	if json.Unmarshal(raw, &env) != nil {
 		return errors.New("invalid iSecure response")
@@ -146,19 +154,26 @@ func (c *serviceClient) post(ctx context.Context, path string, in, out any) erro
 	return nil
 }
 func (c *serviceClient) doors(ctx context.Context) ([]door, error) {
+	if c.profile == "hikcentral-professional-v1" {
+		return c.hcpDoors(ctx)
+	}
 	out := []door{}
 	seen := map[string]bool{}
 	for page := 1; page <= 1000; page++ {
 		var env struct {
 			Code json.RawMessage `json:"code"`
 			Data struct {
-				Total int    `json:"total"`
+				Total *int   `json:"total"`
 				List  []door `json:"list"`
 			} `json:"data"`
 		}
 		if err := c.post(ctx, doorListPath, map[string]any{"pageNo": page, "pageSize": 1000, "resourceType": "door"}, &env); err != nil {
 			return nil, err
 		}
+		if env.Data.Total == nil || *env.Data.Total < 0 || env.Data.List == nil {
+			return nil, errors.New("incomplete catalog snapshot")
+		}
+		before := len(out)
 		for _, d := range env.Data.List {
 			if d.IndexCode == "" || d.ResourceType != "door" {
 				continue
@@ -168,27 +183,34 @@ func (c *serviceClient) doors(ctx context.Context) ([]door, error) {
 				out = append(out, d)
 			}
 		}
-		if (env.Data.Total > 0 && len(out) >= env.Data.Total) || len(env.Data.List) == 0 || (env.Data.Total <= 0 && len(env.Data.List) < 1000) {
+		if len(out) == *env.Data.Total {
 			return out, nil
 		}
+		if len(out) > *env.Data.Total || len(out) == before {
+			return nil, errors.New("inconsistent catalog snapshot")
+		}
+
 	}
 	return nil, errors.New("door catalog exceeded page safety limit")
 }
 
 type handler struct {
-	info      sdk.ConnectorInfo
-	mu        sync.RWMutex
-	bound     map[string]map[string]any
-	tokens    map[string]string
-	clients   map[string]mqtt.Client
-	reconcile chan struct{}
+	info         sdk.ConnectorInfo
+	mu           sync.RWMutex
+	bound        map[string]map[string]any
+	tokens       map[string]string
+	clients      map[string]mqtt.Client
+	reconcile    chan struct{}
+	commandMu    sync.Mutex
+	seenCommands map[string]bool
+	catalogs     map[string]map[string]bool
 }
 
 func newHandler(info sdk.ConnectorInfo) *handler {
-	return &handler{info: info, bound: map[string]map[string]any{}, tokens: map[string]string{}, clients: map[string]mqtt.Client{}, reconcile: make(chan struct{}, 1)}
+	return &handler{info: info, bound: map[string]map[string]any{}, tokens: map[string]string{}, clients: map[string]mqtt.Client{}, reconcile: make(chan struct{}, 1), seenCommands: map[string]bool{}, catalogs: map[string]map[string]bool{}}
 }
 func (h *handler) FormConfig(context.Context) (sdk.FormConfig, error) {
-	return sdk.FormConfig{Schema: map[string]any{"type": "object", "title": "海康 iSecure Center 门禁目录", "properties": map[string]any{"base_url": map[string]any{"type": "string", "title": "iSecure HTTPS 地址"}, "app_key": map[string]any{"type": "string", "title": "AppKey"}, "app_secret": map[string]any{"type": "string", "title": "AppSecret", "inputType": "password"}}, "required": []string{"base_url", "app_key", "app_secret"}, "x-order": []string{"base_url", "app_key", "app_secret"}}}, nil
+	return sdk.FormConfig{Schema: map[string]any{"type": "object", "title": "海康 iSecure Center 门禁目录", "properties": map[string]any{"base_url": map[string]any{"type": "string", "title": "iSecure HTTPS 地址"}, "app_key": map[string]any{"type": "string", "title": "AppKey"}, "api_profile": map[string]any{"type": "string", "enum": []string{"isecure", "hikcentral-professional-v1"}, "default": "isecure"}, "user_id": map[string]any{"type": "string"}, "enable_control": map[string]any{"type": "boolean", "default": false}, "enable_management": map[string]any{"type": "boolean", "title": "允许目录管理命令", "default": false}, "app_secret": map[string]any{"type": "string", "title": "AppSecret", "inputType": "password"}}, "required": []string{"base_url", "app_key", "app_secret"}, "x-order": []string{"base_url", "app_key", "app_secret"}}}, nil
 }
 func (h *handler) FormConfigFor(ctx context.Context, r sdk.FormConfigRequest) (sdk.FormConfig, error) {
 	if r.FormType == "CFG" {
@@ -240,6 +262,10 @@ func (h *handler) ListDevices(ctx context.Context, r sdk.DeviceListRequest) (sdk
 func (h *handler) OnDeviceAdd(_ context.Context, r sdk.DeviceAddRequest) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if c := h.clients[r.DeviceID]; c != nil {
+		c.Disconnect(0)
+		delete(h.clients, r.DeviceID)
+	}
 	h.bound[r.DeviceID] = clone(r.DeviceConfig)
 	h.tokens[r.DeviceID] = r.AccessToken
 	return nil
@@ -247,6 +273,10 @@ func (h *handler) OnDeviceAdd(_ context.Context, r sdk.DeviceAddRequest) error {
 func (h *handler) OnConfigUpdate(_ context.Context, r sdk.ConfigUpdateRequest) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if c := h.clients[r.DeviceID]; c != nil {
+		c.Disconnect(0)
+		delete(h.clients, r.DeviceID)
+	}
 	h.bound[r.DeviceID] = clone(r.DeviceConfig)
 	return nil
 }
@@ -350,9 +380,7 @@ func (h *handler) publishTelemetry(ctx context.Context) {
 			g.index[d.IndexCode] = true
 		}
 		for _, id := range g.ids {
-			if !g.index[value(cfgs[id], "remote_id")] {
-				continue
-			}
+
 			h.mu.Lock()
 			token := tokens[id]
 			m := h.clients[id]
@@ -367,13 +395,20 @@ func (h *handler) publishTelemetry(ctx context.Context) {
 					m = nil
 				} else {
 					h.clients[id] = m
+					h.subscribeManagement(m, id, clone(cfgs[id]))
 				}
 			}
 			h.mu.Unlock()
 			if m != nil {
-				b, _ := json.Marshal(map[string]any{"door_catalog_present": 1, "observed_at": time.Now().UTC().Format(time.RFC3339Nano)})
+				h.mu.RLock()
+				if !sameConfig(h.bound[id], cfgs[id]) || h.tokens[id] != tokens[id] {
+					h.mu.RUnlock()
+					continue
+				}
+				b, _ := json.Marshal(map[string]any{"door_catalog_present": boolInt(g.index[value(cfgs[id], "remote_id")]), "catalog_query_ok": 1, "observed_at": time.Now().UTC().Format(time.RFC3339Nano)})
 				t := m.Publish("devices/telemetry", 0, false, b)
 				t.WaitTimeout(5 * time.Second)
+				h.mu.RUnlock()
 			}
 		}
 	}

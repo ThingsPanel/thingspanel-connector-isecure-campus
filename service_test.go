@@ -83,3 +83,14 @@ func TestBoundDoorConfigUpdateAndRemoval(t *testing.T) {
 		t.Fatalf("binding not removed: %#v %#v", cfgs, tokens)
 	}
 }
+
+func TestIncompleteCatalogIsNotRemoval(t *testing.T) {
+	for _, body := range []string{`{"code":"0"}`, `{"code":"0","data":{"total":2,"list":[]}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) }))
+		c := &serviceClient{base: srv.URL, key: "k", secret: "s", http: srv.Client()}
+		if _, err := c.doors(context.Background()); err == nil {
+			t.Fatal("incomplete snapshot accepted as removal")
+		}
+		srv.Close()
+	}
+}

@@ -2,11 +2,11 @@ apiVersion: device-connector/v1alpha1
 kind: DeviceConnectorManifest
 metadata:
   name: isecure-campus
-  displayName: "海康 iSecure Center 园区门禁"
+  displayName: "海康iSecure/HikCentral门禁接入"
   connectorKey: isecure-campus
-  version: "0.1.0"
+  version: "1.1.0"
 spec:
-  image: registry.example.com/isecure-campus:0.1.0
+  image: ghcr.io/thingspanel/thingspanel-connector-isecure-campus:1.1.0
   httpPort: 9001
   healthCheckPath: /health
   mqttTopicPrefix: "plugin/isecure-campus/"

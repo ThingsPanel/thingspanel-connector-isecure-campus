@@ -73,6 +73,12 @@ func reconcileOnce(ctx context.Context, platform *sdk.PlatformClient, h *handler
 			if n, _ := dev["device_number"].(string); n != "" {
 				cfg["device_number"] = n
 			}
+			cfg["enable_management"] = voucher["enable_management"]
+			cfg["enable_control"] = voucher["enable_control"]
+			cfg["api_profile"] = voucher["api_profile"]
+			for _, key := range []string{"base_url", "app_key", "app_secret", "user_id"} {
+				cfg[key] = voucher[key]
+			}
 			deviceVoucher := parseMap(dev["voucher"])
 			token, _ := deviceVoucher["username"].(string)
 			if old, ok := current[id]; !ok || tokens[id] != token {
